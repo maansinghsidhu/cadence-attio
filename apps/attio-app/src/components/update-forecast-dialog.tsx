@@ -37,11 +37,10 @@ export default function UpdateForecastDialog({
             variant: "success",
           });
           hideDialog();
-        } catch (err) {
-          console.error("Forecast update error", err);
+        } catch {
           await showToast({
             title: "Could not update forecast",
-            text: "Please check your Cadence workspace connection in Settings.",
+            text: "Ensure this deal is synced and check your Cadence workspace connection in Settings.",
             variant: "error",
           });
         }

@@ -45,7 +45,20 @@ function DealInspectionTabBody({ recordId }: { recordId: string }) {
     data.aiBrief ? { summary: data.aiBrief.summary, nextBestAction: data.aiBrief.nextBestAction } : null
   );
 
-  const { deal, methodology, criteria, portalUrl } = data;
+  const { deal, methodology, criteria, portalUrl, notSynced, isDemoMode } = data;
+
+  if (notSynced || !deal) {
+    return (
+      <Stack>
+        <Banner size="large" title="Deal Not Yet Synced to Cadence" variant="neutral">
+          {isDemoMode
+            ? "Cadence is running in preview mode because no Workspace API Key is configured in App Settings yet. Connect your workspace in the Cadence Executive Portal and paste your API key into Settings."
+            : "This Attio deal has not been synced to Cadence yet. Trigger a sync from the Cadence Executive Portal."}
+        </Banner>
+        <Link href={portalUrl}>Open Cadence Executive Portal</Link>
+      </Stack>
+    );
+  }
 
   return (
     <Stack>

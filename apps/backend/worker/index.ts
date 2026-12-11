@@ -23,13 +23,15 @@ import {
   type SnapshotDeal,
 } from "@cadence/core";
 import { runDealInspection } from "./ai.js";
-import { fetchAttioDeals } from "./attio-sync.js";
+import { fetchAttioDeals, verifyAttioWorkspaceToken } from "./attio-sync.js";
 import type { Env, SessionPayload } from "./env.js";
 import {
+  encryptSecret,
   logStructured,
   securityHeadersMiddleware,
   sha256Hex,
   signSessionToken,
+  timingSafeEqualStr,
   verifySessionToken,
   verifyStripeSignature,
 } from "./security.js";
@@ -277,7 +279,9 @@ export function createApp() {
         attioWorkspaceId: DEMO_ATTIO_WORKSPACE_ID,
         role: "admin",
       },
-      c.env
+      c.env,
+      60 * 60 * 24 * 7,
+      c.req.url
     );
     return c.json({
       token,
@@ -305,15 +309,65 @@ export function createApp() {
     }
 
     const { attioWorkspaceId, workspaceName, attioAccessToken } = parsed.data;
+    if (attioWorkspaceId === DEMO_ATTIO_WORKSPACE_ID) {
+      return c.json(
+        { error: { code: "DEMO_WORKSPACE_RESERVED", message: "Demo workspace ID is reserved.", requestId: c.get("requestId") } },
+        403
+      );
+    }
+
     const existing = await c.env.DB.prepare(
-      "SELECT id, plan FROM workspaces WHERE attio_workspace_id = ?"
+      "SELECT id, plan, api_key_hash FROM workspaces WHERE attio_workspace_id = ?"
     )
       .bind(attioWorkspaceId)
-      .first<{ id: string; plan: PlanTier }>();
+      .first<{ id: string; plan: PlanTier; api_key_hash: string }>();
 
     let workspaceId = existing?.id;
     let plan: PlanTier = existing?.plan ?? "free";
     let issuedApiKey: string | undefined;
+
+    if (existing) {
+      // Prevent unauthenticated cross-tenant workspace takeover: require valid session/API-key or verified Attio token for this workspace
+      const authHeader = c.req.header("authorization") || "";
+      const apiKeyHeader = c.req.header("x-cadence-api-key") || "";
+      let authorized = false;
+
+      if (authHeader.startsWith("Bearer ")) {
+        const session = await verifySessionToken(authHeader.slice(7).trim(), c.env, c.req.url);
+        if (session && session.workspaceId === existing.id) {
+          authorized = true;
+        }
+      }
+      if (!authorized && apiKeyHeader) {
+        const hashed = await sha256Hex(apiKeyHeader.trim());
+        if (timingSafeEqualStr(hashed, existing.api_key_hash)) {
+          authorized = true;
+        }
+      }
+      if (!authorized && attioAccessToken) {
+        const verified = await verifyAttioWorkspaceToken(attioAccessToken);
+        if (verified && (verified.workspaceId === attioWorkspaceId || verified.workspaceSlug === attioWorkspaceId)) {
+          authorized = true;
+        }
+      }
+
+      if (!authorized) {
+        return c.json(
+          {
+            error: {
+              code: "WORKSPACE_ALREADY_CONNECTED",
+              message: "This Attio workspace is already connected. Authenticate with your Workspace API Key or valid Attio token to reconnect.",
+              requestId: c.get("requestId"),
+            },
+          },
+          403
+        );
+      }
+    }
+
+    const encryptedToken = attioAccessToken
+      ? await encryptSecret(attioAccessToken, c.env, c.req.url)
+      : null;
 
     if (!workspaceId) {
       workspaceId = `ws_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
@@ -323,21 +377,22 @@ export function createApp() {
         `INSERT INTO workspaces (id, attio_workspace_id, name, plan, attio_access_token_enc, api_key_hash)
          VALUES (?, ?, ?, 'free', ?, ?)`
       )
-        .bind(workspaceId, attioWorkspaceId, workspaceName, attioAccessToken ?? null, keyHash)
+        .bind(workspaceId, attioWorkspaceId, workspaceName, encryptedToken, keyHash)
         .run();
-    } else if (attioAccessToken) {
+    } else if (encryptedToken) {
       await c.env.DB.prepare(
         "UPDATE workspaces SET name = ?, attio_access_token_enc = ?, updated_at = datetime('now') WHERE id = ?"
       )
-        .bind(workspaceName, attioAccessToken, workspaceId)
+        .bind(workspaceName, encryptedToken, workspaceId)
         .run();
     }
 
     let syncedDeals = 0;
     if (attioAccessToken) {
       try {
+        const limits = getPlanLimits(plan);
         const deals = await fetchAttioDeals(attioAccessToken);
-        for (const d of deals) {
+        for (const d of deals.slice(0, limits.maxActiveDeals)) {
           await upsertDealInDb(c.env.DB, workspaceId, d, "MEDDPICC");
           syncedDeals += 1;
         }
@@ -348,7 +403,9 @@ export function createApp() {
 
     const token = await signSessionToken(
       { workspaceId, attioWorkspaceId, role: "admin" },
-      c.env
+      c.env,
+      60 * 60 * 24 * 7,
+      c.req.url
     );
 
     return c.json({
@@ -388,25 +445,39 @@ export function createApp() {
       return c.json({ error: { code: "MISSING_EVENT_ID", message: "Missing Stripe event id", requestId: c.get("requestId") } }, 400);
     }
 
+    const obj = event.data?.object ?? {};
+    const metadata = (obj.metadata as Record<string, string> | undefined) ?? {};
+    const customerId = typeof obj.customer === "string" ? obj.customer : null;
+    const subId =
+      typeof obj.subscription === "string"
+        ? obj.subscription
+        : eventType.startsWith("customer.subscription.") && typeof obj.id === "string"
+          ? obj.id
+          : null;
+
+    let workspaceId: string | undefined = metadata.workspaceId;
+    if (!workspaceId && (subId || customerId)) {
+      const matched = await c.env.DB.prepare(
+        "SELECT id FROM workspaces WHERE stripe_subscription_id = ? OR stripe_customer_id = ? LIMIT 1"
+      )
+        .bind(subId ?? "", customerId ?? "")
+        .first<{ id: string }>();
+      workspaceId = matched?.id;
+    }
+
     // Idempotent deduplication via UNIQUE(event_id)
     const insertRes = await c.env.DB.prepare(
-      "INSERT OR IGNORE INTO webhook_events (id, provider, event_id, event_type) VALUES (?, 'stripe', ?, ?)"
+      "INSERT OR IGNORE INTO webhook_events (id, provider, event_id, event_type, workspace_id) VALUES (?, 'stripe', ?, ?, ?)"
     )
-      .bind(crypto.randomUUID(), eventId, eventType)
+      .bind(crypto.randomUUID(), eventId, eventType, workspaceId ?? null)
       .run();
 
     if ((insertRes.meta?.changes ?? 0) === 0) {
       return c.json({ received: true, duplicate: true });
     }
 
-    const obj = event.data?.object ?? {};
-    const metadata = (obj.metadata as Record<string, string> | undefined) ?? {};
-    const workspaceId = metadata.workspaceId;
-
-    if (workspaceId && (eventType === "checkout.session.completed" || eventType === "customer.subscription.updated")) {
+    if (workspaceId && eventType === "checkout.session.completed") {
       const requestedPlan = (metadata.plan === "scale" ? "scale" : "growth") as PlanTier;
-      const customerId = typeof obj.customer === "string" ? obj.customer : null;
-      const subId = typeof obj.subscription === "string" ? obj.subscription : typeof obj.id === "string" ? obj.id : null;
       await c.env.DB.prepare(
         `UPDATE workspaces
          SET plan = ?, stripe_customer_id = COALESCE(?, stripe_customer_id),
@@ -416,6 +487,44 @@ export function createApp() {
       )
         .bind(requestedPlan, customerId, subId, workspaceId)
         .run();
+    } else if (workspaceId && eventType === "customer.subscription.updated") {
+      const subStatus = typeof obj.status === "string" ? obj.status : "active";
+      if (subStatus === "active" || subStatus === "trialing") {
+        const metaPlan = metadata.plan === "scale" ? "scale" : metadata.plan === "growth" ? "growth" : null;
+        if (metaPlan) {
+          await c.env.DB.prepare(
+            `UPDATE workspaces
+             SET plan = ?, stripe_customer_id = COALESCE(?, stripe_customer_id),
+                 stripe_subscription_id = COALESCE(?, stripe_subscription_id),
+                 subscription_status = ?, updated_at = datetime('now')
+             WHERE id = ?`
+          )
+            .bind(metaPlan, customerId, subId, subStatus, workspaceId)
+            .run();
+        } else {
+          await c.env.DB.prepare(
+            `UPDATE workspaces
+             SET stripe_customer_id = COALESCE(?, stripe_customer_id),
+                 stripe_subscription_id = COALESCE(?, stripe_subscription_id),
+                 subscription_status = ?, updated_at = datetime('now')
+             WHERE id = ?`
+          )
+            .bind(customerId, subId, subStatus, workspaceId)
+            .run();
+        }
+      } else if (subStatus === "canceled" || subStatus === "unpaid" || subStatus === "incomplete_expired") {
+        await c.env.DB.prepare(
+          `UPDATE workspaces SET plan = 'free', subscription_status = ?, updated_at = datetime('now') WHERE id = ?`
+        )
+          .bind(subStatus, workspaceId)
+          .run();
+      } else {
+        await c.env.DB.prepare(
+          `UPDATE workspaces SET subscription_status = ?, updated_at = datetime('now') WHERE id = ?`
+        )
+          .bind(subStatus, workspaceId)
+          .run();
+      }
     } else if (workspaceId && eventType === "customer.subscription.deleted") {
       await c.env.DB.prepare(
         `UPDATE workspaces SET plan = 'free', subscription_status = 'canceled', updated_at = datetime('now') WHERE id = ?`
@@ -444,7 +553,7 @@ export function createApp() {
     const apiKeyHeader = c.req.header("x-cadence-api-key") || "";
 
     if (authHeader.startsWith("Bearer ")) {
-      const session = await verifySessionToken(authHeader.slice(7).trim(), c.env);
+      const session = await verifySessionToken(authHeader.slice(7).trim(), c.env, c.req.url);
       if (session) {
         c.set("session", session);
         return next();
@@ -704,7 +813,7 @@ export function createApp() {
     amount: z.number().min(0).optional(),
     closeDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
     nextStep: z.string().max(500).optional(),
-    nextStepDueAt: z.string().nullable().optional(),
+    nextStepDueAt: z.string().max(40).nullable().optional(),
     scorecard: z.record(z.string(), ScorecardEntrySchema).optional(),
     notesExcerpt: z.string().max(4000).optional(),
   });
@@ -1066,10 +1175,13 @@ export function createApp() {
       cancel_url: `${c.env.APP_URL}/?billing=canceled`,
       "metadata[workspaceId]": session.workspaceId,
       "metadata[plan]": plan,
+      "subscription_data[metadata][workspaceId]": session.workspaceId,
+      "subscription_data[metadata][plan]": plan,
     });
 
     const stripeRes = await fetch("https://api.stripe.com/v1/checkout/sessions", {
       method: "POST",
+      signal: AbortSignal.timeout(12000),
       headers: {
         Authorization: `Bearer ${c.env.STRIPE_SECRET_KEY}`,
         "Content-Type": "application/x-www-form-urlencoded",
@@ -1084,10 +1196,10 @@ export function createApp() {
     return c.json({ url: checkout.url });
   });
 
-  // Attio App Store required legal & documentation pages
+  // Attio App Store required legal, support & documentation pages
   const renderDocPage = (title: string, bodyHtml: string) =>
     new Response(
-      `<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>${title} — Cadence</title><style>body{font-family:Inter,system-ui,sans-serif;max-width:740px;margin:48px auto;padding:0 24px;color:#0f172a;line-height:1.65}h1{font-size:28px;margin-bottom:8px}h2{font-size:18px;margin-top:28px}a{color:#2563eb}.meta{color:#64748b;font-size:14px;margin-bottom:32px}</style></head><body><h1>${title}</h1><p class="meta">Cadence by Northfield Software LTD · 89 Queens Head Road, Birmingham, UK · Support: <a href="mailto:maanindersinghsidhu@gmail.com">maanindersinghsidhu@gmail.com</a></p>${bodyHtml}<p style="margin-top:40px"><a href="/">&larr; Back to Cadence Portal</a></p></body></html>`,
+      `<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>${title} — Cadence</title><style>body{font-family:Inter,system-ui,sans-serif;max-width:740px;margin:48px auto;padding:0 24px;color:#0f172a;line-height:1.65}h1{font-size:28px;margin-bottom:8px}h2{font-size:18px;margin-top:28px}a{color:#2563eb}.meta{color:#475569;font-size:14px;margin-bottom:32px}</style></head><body><main><h1>${title}</h1><p class="meta">Cadence by Northfield Software LTD · 89 Queens Head Road, Birmingham, UK · Support: <a href="mailto:maanindersinghsidhu@gmail.com">maanindersinghsidhu@gmail.com</a></p>${bodyHtml}<p style="margin-top:40px"><a href="/">&larr; Back to Cadence Portal</a></p></main></body></html>`,
       { headers: { "Content-Type": "text/html; charset=utf-8" } }
     );
 
@@ -1118,11 +1230,20 @@ export function createApp() {
     )
   );
 
+  app.get("/support", () =>
+    renderDocPage(
+      "Support & Contact",
+      `<h2>1. Technical Support</h2><p>Need help connecting your Attio workspace, configuring MEDDPICC/SPICED/BANT criteria, or auditing a pipeline waterfall? Email <a href="mailto:maanindersinghsidhu@gmail.com">maanindersinghsidhu@gmail.com</a> or call +44 7821 354276 (Mon–Fri, 09:00–18:00 UK).</p>
+      <h2>2. Security & Compliance Inquiries</h2><p>To report a security issue or request workspace data export/deletion under GDPR, email <a href="mailto:maanindersinghsidhu@gmail.com">maanindersinghsidhu@gmail.com</a>. Requests are fulfilled within 72 hours.</p>
+      <h2>3. Helpful Links</h2><p><a href="/docs">Documentation & Setup Guide</a> · <a href="/privacy">Privacy Policy</a> · <a href="/terms">Terms of Service</a></p>`
+    )
+  );
+
   // Compliance webhook endpoint (GDPR/data deletion & marketplace HMAC verification)
   app.post("/webhooks/compliance", async (c) => {
     const rawBody = await c.req.text();
     const sigHeader = c.req.header("stripe-signature") ?? c.req.header("x-webhook-signature") ?? null;
-    const secret = c.env.STRIPE_WEBHOOK_SECRET || c.env.SESSION_SECRET || "";
+    const secret = c.env.STRIPE_WEBHOOK_SECRET || "";
     const valid = await verifyStripeSignature(rawBody, sigHeader, secret);
     if (!valid) {
       return c.json(
@@ -1155,16 +1276,40 @@ async function upsertDealInDb(
   methodology: Methodology
 ): Promise<void> {
   const existing = await db
-    .prepare("SELECT close_date, initial_close_date, slip_count FROM deal_states WHERE workspace_id = ? AND attio_deal_id = ?")
+    .prepare(
+      `SELECT close_date, initial_close_date, slip_count, forecast_category, manager_category,
+              next_step, next_step_due_at, scorecard_json, notes_excerpt
+       FROM deal_states WHERE workspace_id = ? AND attio_deal_id = ?`
+    )
     .bind(workspaceId, deal.attioDealId)
-    .first<{ close_date: string; initial_close_date: string; slip_count: number }>();
+    .first<{
+      close_date: string;
+      initial_close_date: string;
+      slip_count: number;
+      forecast_category: DealRecord["forecastCategory"];
+      manager_category: DealRecord["managerCategory"];
+      next_step: string;
+      next_step_due_at: string | null;
+      scorecard_json: string;
+      notes_excerpt: string;
+    }>();
 
   const initialCloseDate = existing?.initial_close_date ?? deal.initialCloseDate;
   const slipCount =
     (existing?.slip_count ?? deal.slipCount) +
     (existing && deal.closeDate > existing.close_date ? 1 : 0);
 
-  const normalized: DealRecord = { ...deal, initialCloseDate, slipCount };
+  const normalized: DealRecord = {
+    ...deal,
+    initialCloseDate,
+    slipCount,
+    forecastCategory: existing?.forecast_category ?? deal.forecastCategory,
+    managerCategory: existing ? existing.manager_category : deal.managerCategory,
+    nextStep: existing?.next_step || deal.nextStep,
+    nextStepDueAt: existing?.next_step_due_at ?? deal.nextStepDueAt,
+    scorecard: existing ? parseJsonRecord(existing.scorecard_json, deal.scorecard) : deal.scorecard,
+    notesExcerpt: existing?.notes_excerpt || deal.notesExcerpt,
+  };
   const risk = assessDealRisk(normalized, { methodology });
   const meddpiccScore = computeScorecardScore(normalized.scorecard, methodology);
 
@@ -1292,7 +1437,19 @@ export default {
     const label = `Auto Weekly Snapshot (${now.toISOString().slice(0, 10)})`;
 
     for (const ws of workspaces.results ?? []) {
-      await captureWorkspaceSnapshot(env.DB, ws, period, label);
+      const start = Date.now();
+      try {
+        await captureWorkspaceSnapshot(env.DB, ws, period, label);
+      } catch (err) {
+        logStructured({
+          requestId: "cron",
+          workspaceId: ws.id,
+          action: "CRON snapshot",
+          status: 500,
+          durationMs: Date.now() - start,
+          errorCode: err instanceof Error ? err.message : "SNAPSHOT_ERROR",
+        });
+      }
     }
   },
 };

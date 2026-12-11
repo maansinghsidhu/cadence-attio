@@ -44,6 +44,26 @@ function readFirstValue(values: Record<string, unknown[]>, keys: string[]): Reco
   return null;
 }
 
+export async function verifyAttioWorkspaceToken(
+  token: string
+): Promise<{ workspaceId?: string; workspaceSlug?: string } | null> {
+  try {
+    const res = await fetchAttioWithRetry("/self", token, { method: "GET" });
+    if (!res.ok) return null;
+    const json = (await res.json()) as {
+      workspace_id?: string;
+      workspace_slug?: string;
+      workspace?: { id?: string; slug?: string };
+    };
+    return {
+      workspaceId: json.workspace_id ?? json.workspace?.id,
+      workspaceSlug: json.workspace_slug ?? json.workspace?.slug,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchAttioDeals(token: string, maxPages = 10): Promise<DealRecord[]> {
   const deals: DealRecord[] = [];
   let offset = 0;

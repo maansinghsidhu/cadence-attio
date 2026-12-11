@@ -58,6 +58,16 @@ export function setStoredToken(token: string): void {
   localStorage.setItem(TOKEN_KEY, token);
 }
 
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    public readonly status: number
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
 async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
   const token = getStoredToken();
   const headers: Record<string, string> = {
@@ -71,7 +81,7 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(path, { ...init, headers });
   if (!res.ok) {
     const errBody = (await res.json().catch(() => null)) as { error?: { message?: string } } | null;
-    throw new Error(errBody?.error?.message || `Request failed (${res.status})`);
+    throw new ApiError(errBody?.error?.message || `Request failed (${res.status})`, res.status);
   }
   return (await res.json()) as T;
 }
@@ -106,6 +116,14 @@ export async function fetchForecast(period: string, snapshotId?: string): Promis
   const qs = new URLSearchParams({ period });
   if (snapshotId) qs.set("snapshotId", snapshotId);
   return apiFetch<ForecastResponse>(`/api/forecast?${qs.toString()}`);
+}
+
+export async function fetchDealDetail(
+  attioDealId: string
+): Promise<{ deal: EnrichedDeal; aiBrief: DealInspectionBrief | null }> {
+  return apiFetch<{ deal: EnrichedDeal; aiBrief: DealInspectionBrief | null }>(
+    `/api/deals/${encodeURIComponent(attioDealId)}`
+  );
 }
 
 export async function updateDeal(

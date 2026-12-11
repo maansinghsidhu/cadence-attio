@@ -13,8 +13,9 @@ import {
   Sparkles,
   TrendingUp,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ApiError,
   captureSnapshot,
   connectAttioWorkspace,
   downloadForecastCsv,
@@ -65,11 +66,16 @@ export function App() {
   const [attioWsName, setAttioWsName] = useState("");
   const [attioToken, setAttioToken] = useState("");
   const [connecting, setConnecting] = useState(false);
+  const [connectError, setConnectError] = useState<string | null>(null);
   const [issuedApiKey, setIssuedApiKey] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
   const showToast = (type: "success" | "error", text: string) => {
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
     setToast({ type, text });
-    window.setTimeout(() => setToast(null), 4500);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 4500);
   };
 
   const loadData = useCallback(async () => {
@@ -82,14 +88,19 @@ export function App() {
       const res = await fetchForecast(period, snapshotId);
       setData(res);
     } catch (err) {
-      // Retry once with fresh demo session if token expired
-      try {
-        await initDemoSession();
-        const res = await fetchForecast(period, snapshotId);
-        setData(res);
-      } catch (retryErr) {
-        setError(retryErr instanceof Error ? retryErr.message : "Failed to load forecast data");
+      // Only fall back to demo session on 401 Unauthorized (expired/invalid token), never on 500/network glitches
+      if (err instanceof ApiError && err.status === 401) {
+        try {
+          await initDemoSession();
+          const res = await fetchForecast(period, snapshotId);
+          setData(res);
+          return;
+        } catch (retryErr) {
+          setError(retryErr instanceof Error ? retryErr.message : "Failed to load forecast data");
+          return;
+        }
       }
+      setError(err instanceof Error ? err.message : "Failed to load forecast data");
     } finally {
       setLoading(false);
     }
@@ -185,22 +196,43 @@ export function App() {
 
   const handleConnectAttio = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!attioWsId.trim() || !attioWsName.trim()) {
-      showToast("error", "Enter both Attio Workspace ID and Workspace Name.");
+    setConnectError(null);
+    const idTrim = attioWsId.trim();
+    const nameTrim = attioWsName.trim();
+    const tokenTrim = attioToken.trim();
+
+    if (idTrim.length < 2 || !nameTrim) {
+      const msg =
+        idTrim.length < 2 && !nameTrim
+          ? "Enter both Attio Workspace ID (at least 2 characters) and Workspace Name."
+          : idTrim.length < 2
+            ? "Attio Workspace ID / Slug must be at least 2 characters."
+            : "Enter a Workspace Name.";
+      setConnectError(msg);
+      showToast("error", msg);
       return;
     }
+    if (tokenTrim && tokenTrim.length < 10) {
+      const msg = "Attio Access Token must be at least 10 characters when provided.";
+      setConnectError(msg);
+      showToast("error", msg);
+      return;
+    }
+
     setConnecting(true);
     try {
       const res = await connectAttioWorkspace({
-        attioWorkspaceId: attioWsId.trim(),
-        workspaceName: attioWsName.trim(),
-        attioAccessToken: attioToken.trim() || undefined,
+        attioWorkspaceId: idTrim,
+        workspaceName: nameTrim,
+        attioAccessToken: tokenTrim || undefined,
       });
       if (res.apiKey) setIssuedApiKey(res.apiKey);
-      showToast("success", `Connected "${attioWsName.trim()}" (${res.syncedDeals} deals synced).`);
+      showToast("success", `Connected "${nameTrim}" (${res.syncedDeals} deals synced).`);
       await loadData();
     } catch (err) {
-      showToast("error", err instanceof Error ? err.message : "Connection failed");
+      const msg = err instanceof Error ? err.message : "Connection failed";
+      setConnectError(msg);
+      showToast("error", msg);
     } finally {
       setConnecting(false);
     }
@@ -209,8 +241,10 @@ export function App() {
   const handleUpgrade = async (plan: "growth" | "scale") => {
     try {
       const res = await startBillingCheckout(plan);
-      if (res.url) {
+      if (res.url && res.url.startsWith("https://checkout.stripe.com/")) {
         window.location.href = res.url;
+      } else if (res.url) {
+        showToast("error", "Unexpected billing checkout URL returned.");
       }
     } catch (err) {
       showToast("error", err instanceof Error ? err.message : "Billing unavailable");
@@ -247,8 +281,9 @@ export function App() {
                 <button
                   key={item.id}
                   type="button"
+                  aria-current={active ? "page" : undefined}
                   onClick={() => setActiveTab(item.id)}
-                  className={`flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  className={`flex items-center gap-2.5 rounded-lg px-3 py-2.5 sm:py-2 min-h-[44px] sm:min-h-0 text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
                     active
                       ? "bg-slate-900 text-white"
                       : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
@@ -301,7 +336,7 @@ export function App() {
                 setPeriod(e.target.value);
                 setSnapshotId(undefined);
               }}
-              className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-800 focus:border-blue-500 focus:outline-none"
+              className="rounded-lg border border-slate-300 bg-white px-3 py-2 sm:py-1.5 min-h-[44px] sm:min-h-0 text-sm font-medium text-slate-800 focus:border-blue-500 focus:outline-none"
             >
               <option value="2026-Q4">2026-Q4</option>
               <option value="2027-Q1">2027-Q1</option>
@@ -312,7 +347,7 @@ export function App() {
               type="button"
               onClick={handleExportCsv}
               aria-label="Export board forecast CSV"
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 sm:py-1.5 min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
             >
               <Download className="h-4 w-4" />
               <span className="hidden sm:inline">Board CSV</span>
@@ -322,7 +357,7 @@ export function App() {
               type="button"
               onClick={() => void loadData()}
               aria-label="Refresh forecast data"
-              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-blue-700 cursor-pointer"
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-blue-600 px-3 py-2 sm:py-1.5 min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 text-sm font-medium text-white hover:bg-blue-700 cursor-pointer"
             >
               <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
               <span className="hidden sm:inline">Sync</span>
@@ -503,6 +538,7 @@ export function App() {
                           </td>
                           <td className="px-4 py-3.5 text-right">
                             <input
+                              key={`${rep.repId}-${rep.managerOverride ?? "none"}`}
                               type="number"
                               aria-label={`Manager override for ${rep.repName}`}
                               defaultValue={rep.managerOverride ?? ""}
@@ -521,7 +557,7 @@ export function App() {
                                   );
                                 }
                               }}
-                              className="w-28 rounded-md border border-slate-200 px-2 py-1 text-right text-xs tabular-nums text-slate-800 focus:border-blue-500 focus:outline-none disabled:bg-slate-100"
+                              className="w-28 rounded-md border border-slate-200 px-2 py-2 sm:py-1 min-h-[44px] sm:min-h-0 text-right text-xs tabular-nums text-slate-800 focus:border-blue-500 focus:outline-none disabled:bg-slate-100"
                             />
                           </td>
                           <td className="px-4 py-3.5 text-right tabular-nums text-slate-600">
@@ -592,6 +628,7 @@ export function App() {
 
                     <input
                       type="text"
+                      aria-label="Snapshot label"
                       value={snapLabel}
                       onChange={(e) => setSnapLabel(e.target.value)}
                       placeholder="Snapshot label (optional)"
@@ -676,7 +713,11 @@ export function App() {
                             <td className="px-4 py-3 text-slate-600">{m.ownerName}</td>
                             <td
                               className={`px-4 py-3 text-right font-semibold tabular-nums ${
-                                m.deltaAmount >= 0 ? "text-emerald-700" : "text-rose-700"
+                                m.bucket === "closed_won"
+                                  ? "text-blue-700"
+                                  : m.deltaAmount >= 0
+                                    ? "text-emerald-700"
+                                    : "text-rose-700"
                               }`}
                             >
                               {m.deltaAmount >= 0 ? "+" : ""}
@@ -713,6 +754,7 @@ export function App() {
                 <div className="flex flex-wrap items-center gap-2">
                   <input
                     type="search"
+                    aria-label="Search deals, companies, or reps"
                     value={search}
                     onChange={(e) => setSearch(e.target.value)}
                     placeholder="Search deals, companies, reps..."
@@ -845,37 +887,58 @@ export function App() {
                     Link your Attio workspace to sync live Deals and generate a workspace API key for the Attio App SDK Settings page.
                   </p>
                   <div>
-                    <label className="block text-xs font-medium text-slate-600 mb-1">Attio Workspace ID / Slug</label>
+                    <label htmlFor="connect-attio-ws-id" className="block text-xs font-medium text-slate-600 mb-1">
+                      Attio Workspace ID / Slug
+                    </label>
                     <input
+                      id="connect-attio-ws-id"
                       type="text"
                       value={attioWsId}
-                      onChange={(e) => setAttioWsId(e.target.value)}
+                      onChange={(e) => {
+                        setAttioWsId(e.target.value);
+                        if (connectError) setConnectError(null);
+                      }}
                       placeholder="e.g. northfield-hq"
                       className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-slate-600 mb-1">Workspace Name</label>
+                    <label htmlFor="connect-attio-ws-name" className="block text-xs font-medium text-slate-600 mb-1">
+                      Workspace Name
+                    </label>
                     <input
+                      id="connect-attio-ws-name"
                       type="text"
                       value={attioWsName}
-                      onChange={(e) => setAttioWsName(e.target.value)}
+                      onChange={(e) => {
+                        setAttioWsName(e.target.value);
+                        if (connectError) setConnectError(null);
+                      }}
                       placeholder="e.g. Northfield Software"
                       className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-slate-600 mb-1">
+                    <label htmlFor="connect-attio-token" className="block text-xs font-medium text-slate-600 mb-1">
                       Attio Access Token (optional for live deal sync)
                     </label>
                     <input
+                      id="connect-attio-token"
                       type="password"
                       value={attioToken}
-                      onChange={(e) => setAttioToken(e.target.value)}
+                      onChange={(e) => {
+                        setAttioToken(e.target.value);
+                        if (connectError) setConnectError(null);
+                      }}
                       placeholder="attio_live_..."
                       className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
                     />
                   </div>
+                  {connectError && (
+                    <p role="alert" className="text-xs font-medium text-rose-700">
+                      {connectError}
+                    </p>
+                  )}
                   <button
                     type="submit"
                     disabled={connecting}
@@ -964,6 +1027,7 @@ export function App() {
       {/* Slide-over Deal Inspection Drawer */}
       {selectedDeal && data && (
         <DealDrawer
+          key={selectedDeal.attioDealId}
           deal={selectedDeal}
           methodology={data.workspace.methodology}
           criteria={data.workspace.criteria}

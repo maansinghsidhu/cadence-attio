@@ -15,7 +15,19 @@ function DealHealthWidgetBody({ recordId }: { recordId: string }) {
     data: [getDealInspection, recordId],
   });
 
-  const { deal, methodology } = data;
+  const { deal, methodology, notSynced } = data;
+  if (notSynced || !deal) {
+    return (
+      <Widget.TextWidget>
+        <Widget.Title>Cadence Forecast</Widget.Title>
+        <Widget.Text.Primary>Deal not synced yet</Widget.Text.Primary>
+        <Widget.Text.Secondary>
+          Connect your workspace API key in Settings &amp; Sync to score this deal.
+        </Widget.Text.Secondary>
+      </Widget.TextWidget>
+    );
+  }
+
   const catLabel = (deal.managerCategory ?? deal.forecastCategory).replace("_", " ").toUpperCase();
 
   return (

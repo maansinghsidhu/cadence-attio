@@ -7,8 +7,8 @@ import type {
   Methodology,
 } from "@cadence/core";
 import { AlertTriangle, CheckCircle2, Sparkles, X } from "lucide-react";
-import { useState } from "react";
-import { inspectDeal, updateDeal, type MethodologyCriterionMeta } from "../api";
+import { useEffect, useRef, useState } from "react";
+import { fetchDealDetail, inspectDeal, updateDeal, type MethodologyCriterionMeta } from "../api";
 
 const CATEGORIES: Array<{ value: ForecastCategory; label: string }> = [
   { value: "commit", label: "Commit" },
@@ -45,6 +45,32 @@ export function DealDrawer({
   const [inspecting, setInspecting] = useState(false);
   const [brief, setBrief] = useState<DealInspectionBrief | null>(null);
   const [feedback, setFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    closeBtnRef.current?.focus();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
+  useEffect(() => {
+    let active = true;
+    void fetchDealDetail(deal.attioDealId)
+      .then((res) => {
+        if (active && res.aiBrief) {
+          setBrief(res.aiBrief);
+        }
+      })
+      .catch(() => {
+        // Non-blocking: drawer already has enriched deal state
+      });
+    return () => {
+      active = false;
+    };
+  }, [deal.attioDealId]);
 
   const handleSave = async () => {
     setSaving(true);
@@ -117,14 +143,17 @@ export function DealDrawer({
       role="dialog"
       aria-modal="true"
       aria-label={`Inspect ${deal.dealName}`}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
     >
       <div className="flex h-full w-full max-w-2xl flex-col bg-white shadow-2xl border-l border-slate-200">
         {/* Header */}
         <div className="flex items-start justify-between border-b border-slate-200 px-6 py-4">
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-lg font-semibold text-slate-900">{deal.dealName}</h2>
-              <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700">
+              <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700 whitespace-nowrap">
                 {deal.stage}
               </span>
             </div>
@@ -136,10 +165,11 @@ export function DealDrawer({
             </p>
           </div>
           <button
+            ref={closeBtnRef}
             type="button"
             onClick={onClose}
             aria-label="Close drawer"
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+            className="rounded-lg p-2.5 sm:p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-700 cursor-pointer"
           >
             <X className="h-5 w-5" />
           </button>
@@ -160,23 +190,23 @@ export function DealDrawer({
           )}
 
           {/* Top metrics */}
-          <div className="grid grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div className="rounded-xl border border-slate-200 p-3">
               <div className="text-xs font-medium text-slate-500">Deal Health</div>
-              <div className="mt-1 text-xl font-semibold tabular-nums text-slate-900">
+              <div className="mt-1 text-lg sm:text-xl font-semibold tabular-nums text-slate-900">
                 {deal.healthScore}
                 <span className="text-xs font-normal text-slate-400">/100</span>
               </div>
             </div>
             <div className="rounded-xl border border-slate-200 p-3">
               <div className="text-xs font-medium text-slate-500">{methodology} Score</div>
-              <div className="mt-1 text-xl font-semibold tabular-nums text-slate-900">
+              <div className="mt-1 text-lg sm:text-xl font-semibold tabular-nums text-slate-900">
                 {deal.meddpiccScore}%
               </div>
             </div>
             <div className="rounded-xl border border-slate-200 p-3">
               <div className="text-xs font-medium text-slate-500">AI-Adjusted</div>
-              <div className="mt-1 text-xl font-semibold tabular-nums text-slate-900">
+              <div className="mt-1 text-lg sm:text-xl font-semibold tabular-nums text-slate-900 truncate">
                 ${deal.aiAdjustedAmount.toLocaleString()}
               </div>
             </div>
@@ -223,8 +253,11 @@ export function DealDrawer({
           {/* Forecast Controls */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Rep Forecast Category</label>
+              <label htmlFor="drawer-rep-category" className="block text-xs font-medium text-slate-600 mb-1">
+                Rep Forecast Category
+              </label>
               <select
+                id="drawer-rep-category"
                 value={category}
                 onChange={(e) => setCategory(e.target.value as ForecastCategory)}
                 className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-500 focus:outline-none"
@@ -238,10 +271,11 @@ export function DealDrawer({
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">
+              <label htmlFor="drawer-mgr-override" className="block text-xs font-medium text-slate-600 mb-1">
                 Manager Override {!canManagerOverride && "(Growth+)"}
               </label>
               <select
+                id="drawer-mgr-override"
                 value={managerCategory}
                 disabled={!canManagerOverride}
                 onChange={(e) => setManagerCategory(e.target.value)}
@@ -257,10 +291,11 @@ export function DealDrawer({
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">
+              <label htmlFor="drawer-close-date" className="block text-xs font-medium text-slate-600 mb-1">
                 Close Date (Slipped {deal.slipCount}×)
               </label>
               <input
+                id="drawer-close-date"
                 type="date"
                 value={closeDate}
                 onChange={(e) => setCloseDate(e.target.value)}
@@ -269,8 +304,11 @@ export function DealDrawer({
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Mutual Next Step</label>
+              <label htmlFor="drawer-next-step" className="block text-xs font-medium text-slate-600 mb-1">
+                Mutual Next Step
+              </label>
               <input
+                id="drawer-next-step"
                 type="text"
                 value={nextStep}
                 placeholder="e.g. Legal redline call Dec 15"
@@ -348,10 +386,11 @@ export function DealDrawer({
                     </div>
                     <input
                       type="text"
+                      aria-label={`${c.label} evidence`}
                       value={entry.evidence}
                       placeholder={c.prompt}
                       onChange={(e) => updateEvidence(c.key, e.target.value)}
-                      className="w-full rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-800 focus:border-blue-500 focus:bg-white focus:outline-none"
+                      className="w-full rounded-md border border-slate-200 bg-slate-50 px-2.5 py-2 sm:py-1.5 text-xs text-slate-800 focus:border-blue-500 focus:bg-white focus:outline-none"
                     />
                   </div>
                 );

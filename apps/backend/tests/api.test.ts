@@ -25,9 +25,19 @@ function createMockD1() {
       if (normalized.startsWith("select * from workspaces where id = ?")) {
         return (workspaces.get(String(bindings[0])) ?? null) as T | null;
       }
-      if (normalized.startsWith("select id, plan from workspaces where attio_workspace_id = ?")) {
+      if (normalized.startsWith("select id, plan, api_key_hash from workspaces where attio_workspace_id = ?")) {
         for (const ws of workspaces.values()) {
-          if (ws.attio_workspace_id === bindings[0]) return { id: ws.id, plan: ws.plan } as T;
+          if (ws.attio_workspace_id === bindings[0]) {
+            return { id: ws.id, plan: ws.plan, api_key_hash: ws.api_key_hash } as T;
+          }
+        }
+        return null;
+      }
+      if (normalized.startsWith("select id from workspaces where stripe_subscription_id = ?")) {
+        for (const ws of workspaces.values()) {
+          if (ws.stripe_subscription_id === bindings[0] || ws.stripe_customer_id === bindings[1]) {
+            return { id: ws.id } as T;
+          }
         }
         return null;
       }
@@ -199,9 +209,34 @@ function createMockD1() {
         webhookEvents.add(eventId);
         return { meta: { changes: 1 } };
       }
+      if (normalized.startsWith("update workspaces set plan = 'free', subscription_status = 'canceled'")) {
+        const ws = workspaces.get(String(bindings[0]));
+        if (ws) {
+          ws.plan = "free";
+          ws.subscription_status = "canceled";
+        }
+        return { meta: { changes: ws ? 1 : 0 } };
+      }
+      if (normalized.startsWith("update workspaces set plan = 'free'")) {
+        const ws = workspaces.get(String(bindings[1]));
+        if (ws) {
+          ws.plan = "free";
+          ws.subscription_status = bindings[0];
+        }
+        return { meta: { changes: ws ? 1 : 0 } };
+      }
       if (normalized.startsWith("update workspaces set plan = ?")) {
-        const ws = workspaces.get(String(bindings[3]));
-        if (ws) ws.plan = bindings[0];
+        const ws = workspaces.get(String(bindings[4] ?? bindings[3]));
+        if (ws) {
+          ws.plan = bindings[0];
+          if (bindings[1]) ws.stripe_customer_id = bindings[1];
+          if (bindings[2]) ws.stripe_subscription_id = bindings[2];
+        }
+        return { meta: { changes: ws ? 1 : 0 } };
+      }
+      if (normalized.startsWith("update workspaces set subscription_status = ?")) {
+        const ws = workspaces.get(String(bindings[1]));
+        if (ws) ws.subscription_status = bindings[0];
         return { meta: { changes: ws ? 1 : 0 } };
       }
       return { meta: { changes: 1 } };
@@ -368,5 +403,103 @@ describe("Cadence Worker API, Security & Billing", () => {
     expect(patchRes.status).toBe(200);
     const body = (await patchRes.json()) as { deal: { slipCount: number } };
     expect(body.deal.slipCount).toBe(1);
+  });
+
+  it("blocks unauthenticated takeover of existing workspaces and handles Stripe downgrade webhooks", async () => {
+    // 1. Register new tenant C
+    const wsCRes = await app.request(
+      "/api/auth/connect-attio",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ attioWorkspaceId: "tenant_c", workspaceName: "Tenant C" }),
+      },
+      env
+    );
+    expect(wsCRes.status).toBe(200);
+    const { workspaceId: wsCId, apiKey: wsCApiKey } = (await wsCRes.json()) as {
+      workspaceId: string;
+      apiKey: string;
+    };
+
+    // 2. Unauthenticated attacker trying to claim tenant_c must be rejected (403)
+    const hijackRes = await app.request(
+      "/api/auth/connect-attio",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ attioWorkspaceId: "tenant_c", workspaceName: "Hijacked" }),
+      },
+      env
+    );
+    expect(hijackRes.status).toBe(403);
+
+    // 3. Demo workspace ID cannot be claimed via connect-attio
+    const demoHijack = await app.request(
+      "/api/auth/connect-attio",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ attioWorkspaceId: "attio_demo_workspace_v1", workspaceName: "Evil" }),
+      },
+      env
+    );
+    expect(demoHijack.status).toBe(403);
+
+    // 4. Legitimate owner with Workspace API Key CAN reconnect
+    const reconnectRes = await app.request(
+      "/api/auth/connect-attio",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Cadence-Api-Key": wsCApiKey },
+        body: JSON.stringify({ attioWorkspaceId: "tenant_c", workspaceName: "Tenant C" }),
+      },
+      env
+    );
+    expect(reconnectRes.status).toBe(200);
+
+    // 5. Stripe checkout.session.completed upgrades tenant C, then subscription.deleted without metadata downgrades by subscription ID
+    const upPayload = JSON.stringify({
+      id: "evt_up_c",
+      type: "checkout.session.completed",
+      data: { object: { customer: "cus_c", subscription: "sub_c", metadata: { workspaceId: wsCId, plan: "growth" } } },
+    });
+    const upSig = await signStripeHeader(upPayload, env.STRIPE_WEBHOOK_SECRET!);
+    expect(
+      (await app.request("/api/webhooks/stripe", { method: "POST", headers: { "stripe-signature": upSig }, body: upPayload }, env)).status
+    ).toBe(200);
+
+    // Non-active subscription.updated (past_due) must NOT upgrade to scale
+    const pastDuePayload = JSON.stringify({
+      id: "evt_past_due_c",
+      type: "customer.subscription.updated",
+      data: { object: { id: "sub_c", customer: "cus_c", status: "past_due", metadata: { workspaceId: wsCId, plan: "scale" } } },
+    });
+    const pdSig = await signStripeHeader(pastDuePayload, env.STRIPE_WEBHOOK_SECRET!);
+    await app.request("/api/webhooks/stripe", { method: "POST", headers: { "stripe-signature": pdSig }, body: pastDuePayload }, env);
+
+    const wsInfoRes = await app.request("/api/workspace", { headers: { "X-Cadence-Api-Key": wsCApiKey } }, env);
+    expect(((await wsInfoRes.json()) as { plan: string }).plan).toBe("growth");
+
+    // subscription.deleted without metadata still finds tenant C via sub_c and downgrades to free
+    const delPayload = JSON.stringify({
+      id: "evt_del_c",
+      type: "customer.subscription.deleted",
+      data: { object: { id: "sub_c", customer: "cus_c" } },
+    });
+    const delSig = await signStripeHeader(delPayload, env.STRIPE_WEBHOOK_SECRET!);
+    await app.request("/api/webhooks/stripe", { method: "POST", headers: { "stripe-signature": delSig }, body: delPayload }, env);
+
+    const wsAfterDel = await app.request("/api/workspace", { headers: { "X-Cadence-Api-Key": wsCApiKey } }, env);
+    expect(((await wsAfterDel.json()) as { plan: string }).plan).toBe("free");
+  });
+
+  it("serves /support, /privacy, /terms, /docs with 200 HTML and <main> landmark", async () => {
+    for (const path of ["/support", "/privacy", "/terms", "/docs"]) {
+      const res = await app.request(path, {}, env);
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      expect(html).toContain("<main>");
+    }
   });
 });

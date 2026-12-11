@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "attio dev",
     "build": "attio build",
-    "deploy": "attio deploy",
+    "deploy": "attio version create",
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
