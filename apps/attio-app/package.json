@@ -1,5 +1,6 @@
 {
-  "name": "@cadence/attio-app",
+  "name": "cadence-forecast",
+  "description": "Cadence",
   "version": "1.0.0",
   "private": true,
   "type": "module",

@@ -7,10 +7,10 @@
     "apps/*"
   ],
   "scripts": {
-    "build": "npm run build --workspace=@cadence/core && npm run build --workspace=@cadence/backend && npm run build --workspace=@cadence/attio-app",
+    "build": "npm run build --workspace=@cadence/core && npm run build --workspace=@cadence/backend && npm run build --workspace=cadence-forecast",
     "test": "npm run test --workspace=@cadence/core && npm run test --workspace=@cadence/backend",
-    "typecheck": "npm run typecheck --workspace=@cadence/core && npm run typecheck --workspace=@cadence/backend && npm run typecheck --workspace=@cadence/attio-app",
+    "typecheck": "npm run typecheck --workspace=@cadence/core && npm run typecheck --workspace=@cadence/backend && npm run typecheck --workspace=cadence-forecast",
     "dev:backend": "npm run dev --workspace=@cadence/backend",
-    "dev:attio": "npm run dev --workspace=@cadence/attio-app"
+    "dev:attio": "npm run dev --workspace=cadence-forecast"
   }
 }
