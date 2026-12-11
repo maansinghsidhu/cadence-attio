@@ -1,0 +1,22 @@
+{
+  "name": "@cadence/attio-app",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "attio dev",
+    "build": "attio build",
+    "deploy": "attio deploy",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@cadence/core": "*",
+    "attio": "^1.1.12",
+    "react": "^19.0.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.12",
+    "typescript": "^5.8.2"
+  }
+}
